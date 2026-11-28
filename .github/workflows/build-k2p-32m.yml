@@ -1,6 +1,7 @@
-# 把本文件放到 fork 仓库的 .github/workflows/build-k2p-32m.yml
-# 同时把整个 k2p-32m-adaptation/ 目录提交到仓库根目录。
-# 然后在 Actions -> Build FanchmWrt K2P 32M -> Run workflow 即可。
+# 自包含版：适配逻辑与 .config 全部内联，仓库里只需要这一个文件。
+# 用法：替换 fork 仓库 .github/workflows/build-k2p-32m.yml 的内容，
+#       然后 Actions -> Build FanchmWrt K2P 32M -> Run workflow。
+# 不需要再上传 k2p-32m-adaptation/ 目录。
 name: Build FanchmWrt K2P 32M
 
 on:
@@ -39,8 +40,82 @@ jobs:
             rsync subversion swig time unzip util-linux xsltproc zlib1g-dev \
             wget file jq ecj fastjar java-propose-classpath
 
-      - name: Apply K2P 32M adaptation
-        run: bash k2p-32m-adaptation/apply-k2p-32m.sh "$GITHUB_WORKSPACE"
+      - name: Apply K2P 32M adaptation and write .config
+        run: |
+          cat > /tmp/k2p_adapt.py <<'PY'
+          import re, pathlib, sys
+
+          dts = pathlib.Path("target/linux/ramips/dts/mt7621_phicomm_k2p.dts")
+          mk  = pathlib.Path("target/linux/ramips/image/mt7621.mk")
+          for f in (dts, mk):
+              if not f.is_file():
+                  sys.exit("ERROR: 缺少 " + str(f) + "，请确认 ref = fanchmwrt-25.12.6")
+
+          s = dts.read_text(encoding="utf-8")
+          orig = s
+          if "broken-flash-reset" not in s:
+              s, n = re.subn(r"(spi-max-frequency\s*=\s*<[^>]+>;)",
+                             r"\g<1>\n\t\tbroken-flash-reset;", s, count=1)
+              if n != 1:
+                  sys.exit("ERROR: 未找到 spi-max-frequency")
+          if "0x1f60000" not in s:
+              s, n = re.subn(r"0xa0000\s+0xf60000", "0xa0000 0x1f60000", s, count=1)
+              if n != 1:
+                  sys.exit("ERROR: 未找到 16M firmware 分区")
+          if s != orig:
+              dts.write_text(s, encoding="utf-8")
+
+          m = mk.read_text(encoding="utf-8")
+          hit = re.compile(r"define Device/phicomm_k2p\b.*?\nendef", re.S).search(m)
+          if not hit:
+              sys.exit("ERROR: 未找到 Device/phicomm_k2p")
+          block = hit.group(0)
+          if "IMAGE_SIZE := 32128k" not in block:
+              nb, n = re.subn(r"IMAGE_SIZE\s*:=\s*15744k", "IMAGE_SIZE := 32128k", block)
+              if n != 1:
+                  nb, n = re.subn(r"IMAGE_SIZE\s*:=\s*\d+k", "IMAGE_SIZE := 32128k", block)
+              if n != 1:
+                  sys.exit("ERROR: IMAGE_SIZE 格式异常")
+              mk.write_text(m[:hit.start()] + nb + m[hit.end():], encoding="utf-8")
+
+          d = dts.read_text(encoding="utf-8")
+          k = mk.read_text(encoding="utf-8")
+          assert "reg = <0xa0000 0x1f60000>" in d, "firmware 分区未变成 32M"
+          assert "broken-flash-reset" in d, "缺少 broken-flash-reset"
+          assert "IMAGE_SIZE := 32128k" in k, "IMAGE_SIZE 未更新"
+          print("[ok] 32M 适配自检通过")
+          PY
+          cat > .config <<'CFG'
+          CONFIG_TARGET_ramips=y
+          CONFIG_TARGET_ramips_mt7621=y
+          CONFIG_TARGET_ramips_mt7621_DEVICE_phicomm_k2p=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-compat=y
+          CONFIG_PACKAGE_luci-theme-fanchmwrt=y
+          CONFIG_PACKAGE_fwxd=y
+          CONFIG_PACKAGE_luci-app-fwx-app-center=y
+          CONFIG_PACKAGE_luci-app-fwx-dashboard=y
+          CONFIG_PACKAGE_luci-app-fwx-appfilter=y
+          CONFIG_PACKAGE_luci-app-fwx-firewall=y
+          CONFIG_PACKAGE_luci-app-fwx-network=y
+          CONFIG_PACKAGE_luci-app-fwx-system=y
+          CONFIG_PACKAGE_luci-app-fwx-wireless=y
+          CONFIG_PACKAGE_luci-app-fwx-user=y
+          CONFIG_PACKAGE_luci-app-fwx-record=y
+          CONFIG_PACKAGE_luci-app-fwx-traffic-stat=y
+          CONFIG_PACKAGE_luci-app-fwx-session-stat=y
+          CONFIG_PACKAGE_luci-app-fwx-feature=y
+          CONFIG_PACKAGE_luci-app-fwx-resources=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_cfdisk=y
+          CONFIG_PACKAGE_e2fsprogs=y
+          CONFIG_PACKAGE_nano-full=y
+          CONFIG_PACKAGE_openssh-sftp-server=y
+          CFG
+          python3 /tmp/k2p_adapt.py
+          grep -nE "broken-flash-reset|reg = <0xa0000" target/linux/ramips/dts/mt7621_phicomm_k2p.dts
+          grep -nA10 "define Device/phicomm_k2p" target/linux/ramips/image/mt7621.mk | grep IMAGE_SIZE
 
       - name: Update and install feeds
         run: |
