@@ -1,0 +1,218 @@
+# 自包含版 v2：编译 FanchmWrt 红米 AX6000「stock 原厂小分区布局」固件。
+# 在 v1 基础上新增：
+#   kmod-sched-bpf / kmod-sched-core / kmod-veth
+#   以及内核原生 BTF（CONFIG_KERNEL_DEBUG_INFO_BTF），等效替代第三方 vmlinux-btf 包。
+# 用法：把本文件上传到 fork 仓库 .github/workflows/（与 v1 并存，文件名不要改），
+#       然后 Actions -> Build FanchmWrt AX6000 stock (eBPF) -> Run workflow。
+# 不需要上传任何额外目录，所有校验与 .config 都内联在下面。
+#
+# 关于 vmlinux-btf：FanchmWrt/OpenWrt 源码中并没有这个包，它是第三方仓库
+# (kenzok8/vmlinux-btf、Dae Universe 源) 给「已刷好的、没开 BTF 的固件」事后补
+# /sys/kernel/btf/vmlinux 用的。自己编译固件时直接开启内核 BTF 更正确：
+# BTF 与内核严格同源匹配，刷完即可被 dae/daed/Honk 等 CO-RE eBPF 程序使用，
+# 也不需要再 apk add vmlinux-btf。
+name: Build FanchmWrt AX6000 stock (eBPF)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'FanchmWrt 源码分支'
+        required: true
+        default: 'fanchmwrt-25.12.6'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+                      /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential ccache clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libelf-dev libncurses5-dev libncursesw5-dev libssl-dev \
+            python3 python3-dev python3-setuptools python3-distutils \
+            rsync subversion swig time unzip util-linux xsltproc zlib1g-dev \
+            wget file jq ecj fastjar java-propose-classpath \
+            dwarves cmake pkg-config
+
+      - name: Verify stock device / packages and write .config
+        run: |
+          cat > /tmp/ax6000_check.py <<'PY'
+          import pathlib, sys
+
+          dts  = pathlib.Path("target/linux/mediatek/dts/mt7986a-xiaomi-redmi-router-ax6000-stock.dts")
+          dtsi = pathlib.Path("target/linux/mediatek/dts/mt7986a-xiaomi-redmi-router-ax6000.dtsi")
+          mk   = pathlib.Path("target/linux/mediatek/image/filogic.mk")
+          nf   = pathlib.Path("package/kernel/linux/modules/netfilter.mk")
+          ns   = pathlib.Path("package/kernel/linux/modules/netsupport.mk")
+          ck   = pathlib.Path("config/Config-kernel.in")
+          dw   = pathlib.Path("tools/dwarves/Makefile")
+          for f in (dts, dtsi, mk, nf, ns, ck, dw):
+              if not f.is_file():
+                  sys.exit("ERROR: 缺少 " + str(f) + "，请确认 ref = fanchmwrt-25.12.6")
+
+          d = dts.read_text(encoding="utf-8")
+          i = dtsi.read_text(encoding="utf-8")
+          k = mk.read_text(encoding="utf-8")
+          n = nf.read_text(encoding="utf-8")
+          s = ns.read_text(encoding="utf-8")
+          c = ck.read_text(encoding="utf-8")
+
+          # 必须是 stock 小分区布局，不能误用 ubootmod 大分区
+          assert "xiaomi,redmi-router-ax6000-stock" in d, "DTS 不是 stock 布局"
+          assert 'label = "ubi_kernel"' in d and "0x1e00000" in d, "缺少 30MB ubi_kernel 分区"
+          assert 'label = "ubi"' in d and "0x5000000" in d, "缺少 80MB ubi 分区"
+          assert 'label = "Factory"' in i and "0x200000" in i, "缺少 Factory(MAC/EEPROM) 分区"
+          assert "mediatek,nmbm" in d, "stock 布局应启用 NMBM 坏块管理"
+          assert "0x7a80000" not in d, "误用了 ubootmod 大分区 DTS"
+          assert "define Device/xiaomi_redmi-router-ax6000-stock" in k, "未找到 stock 设备定义"
+          assert "IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata" in k, "stock 产物格式异常"
+
+          # nft-queue 及其依赖
+          assert "define KernelPackage/nft-queue" in n, "源码缺少 kmod-nft-queue 定义"
+          assert "define KernelPackage/nfnetlink-queue" in n, "源码缺少 kmod-nfnetlink-queue 定义"
+
+          # 本次新增的三个内核包
+          assert "define KernelPackage/sched-bpf" in s, "源码缺少 kmod-sched-bpf 定义"
+          assert "define KernelPackage/sched-core" in s, "源码缺少 kmod-sched-core 定义"
+          assert "define KernelPackage/veth" in s, "源码缺少 kmod-veth 定义"
+          assert "CONFIG_NET_CLS_BPF" in s and "CONFIG_NET_ACT_BPF" in s, "sched-bpf 内核选项异常"
+
+          # 内核原生 BTF（替代第三方 vmlinux-btf 包）
+          assert "config KERNEL_DEBUG_INFO_BTF" in c, "源码不支持内核 BTF"
+          assert "depends on KERNEL_DEBUG_INFO && !KERNEL_DEBUG_INFO_REDUCED" in c, "BTF 依赖条件变化，需复核 .config"
+          print("[ok] stock 布局 + 5 个内核包 + BTF 支持自检通过")
+          PY
+          python3 /tmp/ax6000_check.py
+
+          cat > .config <<'CFG'
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_xiaomi_redmi-router-ax6000-stock=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-compat=y
+          CONFIG_PACKAGE_luci-theme-fanchmwrt=y
+          CONFIG_PACKAGE_fwxd=y
+          CONFIG_PACKAGE_luci-app-fwx-app-center=y
+          CONFIG_PACKAGE_luci-app-fwx-dashboard=y
+          CONFIG_PACKAGE_luci-app-fwx-appfilter=y
+          CONFIG_PACKAGE_luci-app-fwx-firewall=y
+          CONFIG_PACKAGE_luci-app-fwx-network=y
+          CONFIG_PACKAGE_luci-app-fwx-system=y
+          CONFIG_PACKAGE_luci-app-fwx-wireless=y
+          CONFIG_PACKAGE_luci-app-fwx-user=y
+          CONFIG_PACKAGE_luci-app-fwx-record=y
+          CONFIG_PACKAGE_luci-app-fwx-traffic-stat=y
+          CONFIG_PACKAGE_luci-app-fwx-session-stat=y
+          CONFIG_PACKAGE_luci-app-fwx-feature=y
+          CONFIG_PACKAGE_luci-app-fwx-resources=y
+          CONFIG_PACKAGE_kmod-nft-queue=y
+          CONFIG_PACKAGE_kmod-nfnetlink-queue=y
+          CONFIG_PACKAGE_kmod-sched-bpf=y
+          CONFIG_PACKAGE_kmod-sched-core=y
+          CONFIG_PACKAGE_kmod-veth=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_nano-full=y
+          CONFIG_PACKAGE_openssh-sftp-server=y
+          CONFIG_KERNEL_DEBUG_INFO=y
+          # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          CFG
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure
+        run: |
+          make defconfig
+          echo "--- target ---"
+          grep -E 'CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)|CONFIG_TARGET_mediatek_filogic_DEVICE_xiaomi_redmi' .config
+          echo "--- kernel modules ---"
+          grep -E 'CONFIG_PACKAGE_kmod-(nft-queue|nfnetlink-queue|sched-bpf|sched-core|veth)=' .config
+          echo "--- BTF ---"
+          grep -E 'CONFIG_KERNEL_DEBUG_INFO(_BTF|_REDUCED)?[ =]' .config
+          grep -q '^CONFIG_TARGET_PROFILE="DEVICE_xiaomi_redmi-router-ax6000-stock"' .config || \
+            { echo "ERROR: 目标设备不是 stock"; exit 1; }
+          for p in kmod-nft-queue kmod-nfnetlink-queue kmod-sched-bpf kmod-sched-core kmod-veth; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config || \
+              { echo "ERROR: ${p} 未被选中"; exit 1; }
+          done
+          grep -q '^CONFIG_KERNEL_DEBUG_INFO_BTF=y' .config || \
+            { echo "ERROR: 内核 BTF 未开启，检查 CONFIG_KERNEL_DEBUG_INFO_REDUCED 是否已关闭"; exit 1; }
+
+      - name: Download sources
+        run: make -j"$(nproc)" download
+
+      - name: Build firmware
+        run: make -j"$(nproc)"
+
+      - name: Verify modules and BTF in build output
+        run: |
+          echo "=== 固件 manifest 中的内核模块 ==="
+          grep -H -E "kmod-(nft-queue|nfnetlink-queue|sched-bpf|sched-core|veth)" \
+            bin/targets/mediatek/filogic/*.manifest || \
+            { echo "ERROR: 固件 manifest 缺少必要内核模块"; exit 1; }
+          echo "=== 内核 BTF 配置 ==="
+          btf=$(grep -H 'CONFIG_DEBUG_INFO_BTF=y' build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -3)
+          [ -n "$btf" ] && echo "$btf" || \
+            echo "WARN: 未在内核 .config 检索到 BTF（路径可能不同，以 Configure 步骤自检为准）"
+          echo "=== 编译出的 .ko ==="
+          find build_dir \( -name 'nft_queue.ko' -o -name 'nfnetlink_queue.ko' \
+                            -o -name 'cls_bpf.ko' -o -name 'act_bpf.ko' -o -name 'veth.ko' \) \
+               | head -20
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifacts
+          cp -v bin/targets/mediatek/filogic/*redmi-router-ax6000-stock* artifacts/ || true
+          find bin/targets/mediatek/filogic/packages -maxdepth 1 -type f \
+               \( -name 'kmod-nft-queue*' -o -name 'kmod-nfnetlink-queue*' \
+                  -o -name 'kmod-sched-bpf*' -o -name 'kmod-sched-core*' -o -name 'kmod-veth*' \) \
+               -exec cp -v {} artifacts/ \; 2>/dev/null || true
+          cat > artifacts/BUILD-NOTES.txt <<'TXT'
+          FanchmWrt 红米 AX6000 / stock 原厂小分区布局 / eBPF 增强版
+          ------------------------------------------------------------
+          布局: ubi_kernel 30MB + ubi 80MB (原厂 U-Boot，保留官方分区表)
+          内核模块: kmod-nft-queue, kmod-nfnetlink-queue,
+                    kmod-sched-bpf, kmod-sched-core, kmod-veth
+          BTF: 编译期已开启 CONFIG_KERNEL_DEBUG_INFO_BTF，
+               固件自带 /sys/kernel/btf/vmlinux，无需安装第三方 vmlinux-btf 包。
+
+          刷机提示:
+          1) 本次改动了内核配置，必须重新 sysupgrade 刷入，且不要保留配置。
+          2) 刷完验证:
+             ls /sys/kernel/btf/vmlinux
+             lsmod | grep -E 'cls_bpf|act_bpf|veth|nft_queue'
+             cat /proc/mtd
+          3) 附带的 kmod-*.apk 与本固件内核同源，可单独安装/备份。
+          TXT
+          (cd artifacts && sha256sum ./* > sha256sums.txt 2>/dev/null || true)
+          ls -lh artifacts
+          test -n "$(ls -1 artifacts/*sysupgrade*.bin 2>/dev/null)" || \
+            { echo "ERROR: 未生成 sysupgrade 固件"; exit 1; }
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: fanchmwrt-ax6000-stock-ebpf
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
